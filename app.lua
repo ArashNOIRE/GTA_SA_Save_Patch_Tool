@@ -162,12 +162,15 @@ if #bytes < requiredSize then
     fail(string.format("Save file is truncated: expected at least %d bytes, found %d.", requiredSize, #bytes))
 end
 
+-- Flag byte semantics (confirmed in-game): 0x01 = censored, 0x00 = uncensored
+local FLAG_UNCENSORED, FLAG_CENSORED = 0x00, 0x01
+
 -- Read the initial status of the censorship flag variable
 local OFF_FLAG = currentPlatform.flagOffset + 1
 local flag = bytes[OFF_FLAG]
 
 -- The flag is expected to be a plain boolean; anything else means the layout is not what we think
-if flag ~= 0x00 and flag ~= 0x01 then
+if flag ~= FLAG_UNCENSORED and flag ~= FLAG_CENSORED then
     fail(string.format("Unexpected flag value 0x%02X at offset 0x%X (expected 0x00 or 0x01). Refusing to patch.",
         flag, currentPlatform.flagOffset))
 end
@@ -175,15 +178,15 @@ end
 -- 4. Apply State Toggle Constraints
 local target = mode
 if mode == "auto" then
-    target = (flag == 0x00) and "uc" or "c"
+    target = (flag == FLAG_CENSORED) and "uc" or "c"
 end
 
 local changed = false
-if target == "uc" and flag == 0x00 then
-    bytes[OFF_FLAG] = 0x01
+if target == "uc" and flag == FLAG_CENSORED then
+    bytes[OFF_FLAG] = FLAG_UNCENSORED
     changed = true
-elseif target == "c" and flag == 0x01 then
-    bytes[OFF_FLAG] = 0x00
+elseif target == "c" and flag == FLAG_UNCENSORED then
+    bytes[OFF_FLAG] = FLAG_CENSORED
     changed = true
 end
 
