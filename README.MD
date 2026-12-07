@@ -14,7 +14,8 @@ This tool allows toggling censorship-related flags inside save files, fixes inte
 - **Internal Checksum Recalculation:** Automatically recalculates the game's internal 32-bit checksum to prevent "Corrupted Save File" errors.
 - **Automated Xbox Resigning:** Built-in cryptographic module that automatically calculates and overwrites the mandatory 20-byte original Xbox security header using `HMAC-SHA1` (eliminating the need for third-party tools like XSavSig). See the [Xbox status note](#-supported-versions) below.
 - **Verified Hashing:** The bundled SHA-1 and HMAC-SHA1 implementation is tested against the official FIPS and RFC 2202 test vectors on Lua 5.1, 5.3, 5.4 and LuaJIT.
-- **Structure Validation:** Strict verification of version IDs and "BLOCK" headers to safe-guard against file corruption.
+- **Structure Validation:** Strict verification of version IDs, "BLOCK" headers, file size and the flag value itself. The tool refuses to patch anything that does not match a known layout.
+- **Safe by Default:** Refuses to write to the same path as the input file, and reports problems with a clear error message and a non-zero exit code.
 
 ---
 
@@ -37,6 +38,8 @@ Run the main orchestration script via the terminal by passing the operational mo
 ```bash
 lua app.lua [mode] [input_file] [output_file]
 ```
+
+The output path must be different from the input path. If the save is already in the requested state, no output file is written.
 
 ## Modes
 
@@ -70,7 +73,7 @@ The test suite checks SHA-1 and HMAC-SHA1 against known vectors (including paddi
 - `app.lua` — The primary controller file handling argument parsing, platform detection, block-offset management, and flag toggling.
 - `crypto.lua` — A standalone pure Lua implementation of SHA-1 and HMAC-SHA1. It automatically uses native bitwise operators (Lua 5.3+) or the `bit`/`bit32` libraries when available, and falls back to pure arithmetic otherwise.
 - `debug.lua` — Self-test suite for `crypto.lua`.
-- `Docs.md` — Additional documentation.
+- `Docs.md` — Reverse-engineering notes: save offsets, checksum and Xbox signing.
 
 **Note:** Ensure `crypto.lua` resides in the same directory as `app.lua` so it can be resolved via `require("crypto")`.
 
