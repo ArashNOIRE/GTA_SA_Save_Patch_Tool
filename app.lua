@@ -5,8 +5,22 @@
 -- Import the cryptographic module for Xbox HMAC-SHA1 signing
 local crypto = require("crypto")
 
+-- Lua 5.1 / LuaJIT expose unpack as a global, 5.2+ as table.unpack
+local unpack = table.unpack or unpack
+
+-- Number of bytes converted at once. Passing a whole save (~200 KB) to
+-- string.byte / string.char / unpack in one call overflows the stack on
+-- Lua 5.1 and LuaJIT, so large buffers are always processed in slices.
+local CHUNK = 4096
+
 -- Capture command-line execution arguments
 local mode, inputFile, outputFile = arg[1], arg[2], arg[3]
+
+-- Prints an error message to stderr and exits with a failure code
+local function fail(message)
+    io.stderr:write("Error: " .. message .. "\n")
+    os.exit(1)
+end
 
 -- Validate terminal parameters and present instructions if requirements aren't met
 if not inputFile or not outputFile or (mode ~= "c" and mode ~= "uc" and mode ~= "auto") then
@@ -14,20 +28,38 @@ if not inputFile or not outputFile or (mode ~= "c" and mode ~= "uc" and mode ~= 
     os.exit(1)
 end
 
+-- Never let the output overwrite the input: the original save must stay intact
+if inputFile == outputFile then
+    fail("Input and output paths are identical. Choose a different output file so your original save is not overwritten.")
+end
+
 -- Reads an entire binary file into a 1-indexed Lua byte array table
 local function loadFile(path)
     local f = io.open(path, "rb")
-    if not f then error("Cannot open: " .. path) end
+    if not f then fail("Cannot open: " .. path) end
     local data = f:read("*all")
     f:close()
-    return { data:byte(1, #data) }
+
+    local bytes, n = {}, 0
+    for i = 1, #data, CHUNK do
+        local chunk = { data:byte(i, math.min(i + CHUNK - 1, #data)) }
+        for j = 1, #chunk do bytes[n + j] = chunk[j] end
+        n = n + #chunk
+    end
+    return bytes
 end
 
 -- Writes a 1-indexed Lua byte array table back to disk as a binary stream
 local function saveFile(path, bytes)
     local f = io.open(path, "wb")
-    if not f then error("Cannot open file for writing: " .. path) end
-    for i = 1, #bytes do f:write(string.char(bytes[i])) end
+    if not f then fail("Cannot open file for writing: " .. path) end
+    for i = 1, #bytes, CHUNK do
+        local ok, err = f:write(string.char(unpack(bytes, i, math.min(i + CHUNK - 1, #bytes))))
+        if not ok then
+            f:close()
+            fail("Write failed: " .. tostring(err))
+        end
+    end
     f:close()
 end
 
@@ -45,7 +77,7 @@ end
 local function writeChecksum(bytes, config, baseOffset)
     local sum = calculateChecksum(bytes, config, baseOffset)
     local csIndex = baseOffset + config.csSize + 1
-    
+
     -- Deconstruct the 32-bit summation value into 4 distinct little-endian bytes
     bytes[csIndex]     = sum % 256
     bytes[csIndex + 1] = math.floor(sum / 256) % 256
@@ -56,17 +88,17 @@ end
 -- Recalculates and signs the 20-byte Xbox dashboard integrity block
 local function resignXboxSignature(bytes)
     -- Step 1: Extract the mutable game save data context (everything from byte 21 onwards)
-    local dataBuffer = {}
-    for i = 21, #bytes do 
-        table.insert(dataBuffer, string.char(bytes[i])) 
+    local parts = {}
+    for i = 21, #bytes, CHUNK do
+        parts[#parts + 1] = string.char(unpack(bytes, i, math.min(i + CHUNK - 1, #bytes)))
     end
-    local message = table.concat(dataBuffer)
+    local message = table.concat(parts)
 
     -- Step 2: Convert the unique GTA San Andreas Xbox Signature Key from Hex to Binary
     local hexKey = "E3455E30DB1AEDC5A5CC787CDE5DAACE"
     local keyBuffer = {}
     for i = 1, #hexKey, 2 do
-        table.insert(keyBuffer, string.char(tonumber(hexKey:sub(i, i+1), 16)))
+        table.insert(keyBuffer, string.char(tonumber(hexKey:sub(i, i + 1), 16)))
     end
     local key = table.concat(keyBuffer)
 
@@ -84,21 +116,31 @@ end
 local bytes = loadFile(inputFile)
 
 -- 1. Scan for the structural "BLOCK" magic sequence to establish file alignment
+if #bytes < 25 then
+    fail("File is too small to be a GTA San Andreas save (" .. #bytes .. " bytes).")
+end
+
 local baseOffset = 0
 if string.char(bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]) == "BLOCK" then
     baseOffset = 0 -- Standard alignment (PC/PS2)
 elseif string.char(bytes[21], bytes[22], bytes[23], bytes[24], bytes[25]) == "BLOCK" then
     baseOffset = 20 -- Xbox signature alignment shift
 else
-    error("Invalid save file: 'BLOCK' magic number not found.")
+    fail("Invalid save file: 'BLOCK' magic number not found.")
 end
 
 -- 2. Extract the unique 4-byte Version Identification Signature
+if #bytes < baseOffset + 9 then
+    fail("Save file header is truncated.")
+end
+
 local versionId = string.format("%02X %02X %02X %02X",
     bytes[baseOffset + 6], bytes[baseOffset + 7], bytes[baseOffset + 8], bytes[baseOffset + 9]
 )
 
 -- 3. Match against the system offsets registry
+-- flagOffset: absolute, zero-based offset of the censorship flag byte
+-- csSize:     number of bytes (counted from BLOCK) covered by the checksum
 local SUPPORTED_PLATFORMS = {
     ["0:75 81 DA 35"]  = { name = "PC 1.0",   flagOffset = 0x1452, csSize = 0x317FC },
     ["0:4C DC 1D 64"]  = { name = "PS2 1.03", flagOffset = 0x1462, csSize = 0x317FC },
@@ -109,33 +151,45 @@ local configKey = baseOffset .. ":" .. versionId
 local currentPlatform = SUPPORTED_PLATFORMS[configKey]
 
 if not currentPlatform then
-    error(string.format("Unsupported save or version. ID: %s", versionId))
+    fail(string.format("Unsupported save or version. ID: %s", versionId))
 end
 
 print("Detected Platform: " .. currentPlatform.name)
+
+-- The file must be long enough to contain the whole checksummed block plus the checksum itself
+local requiredSize = baseOffset + currentPlatform.csSize + 4
+if #bytes < requiredSize then
+    fail(string.format("Save file is truncated: expected at least %d bytes, found %d.", requiredSize, #bytes))
+end
 
 -- Read the initial status of the censorship flag variable
 local OFF_FLAG = currentPlatform.flagOffset + 1
 local flag = bytes[OFF_FLAG]
 
+-- The flag is expected to be a plain boolean; anything else means the layout is not what we think
+if flag ~= 0x00 and flag ~= 0x01 then
+    fail(string.format("Unexpected flag value 0x%02X at offset 0x%X (expected 0x00 or 0x01). Refusing to patch.",
+        flag, currentPlatform.flagOffset))
+end
+
 -- 4. Apply State Toggle Constraints
 local target = mode
-if mode == "auto" then 
-    target = (flag == 0x00) and "uc" or "c" 
+if mode == "auto" then
+    target = (flag == 0x00) and "uc" or "c"
 end
 
 local changed = false
-if target == "uc" and flag == 0x00 then 
-    bytes[OFF_FLAG] = 0x01 
+if target == "uc" and flag == 0x00 then
+    bytes[OFF_FLAG] = 0x01
     changed = true
-elseif target == "c" and flag == 0x01 then 
-    bytes[OFF_FLAG] = 0x00 
-    changed = true 
+elseif target == "c" and flag == 0x01 then
+    bytes[OFF_FLAG] = 0x00
+    changed = true
 end
 
 -- Exit immediately if the file is already in the targeted configuration state
 if not changed then
-    print("Save is already in target state. No patch needed.")
+    print("Save is already in target state. No patch needed (no output file written).")
     return
 end
 
@@ -143,6 +197,7 @@ end
 writeChecksum(bytes, currentPlatform, baseOffset)
 
 -- If processing an Xbox layout structure, intercept and calculate the HMAC security wrapper
+-- (must run after the checksum update, because the signature covers the checksum bytes)
 if baseOffset == 20 then
     resignXboxSignature(bytes)
 end
