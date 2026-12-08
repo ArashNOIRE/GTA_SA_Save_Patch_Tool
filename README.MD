@@ -98,6 +98,26 @@ Any result, positive or negative, is useful.
 
 ---
 
+## 🤖 AI Assistance Disclosure
+
+The idea, architecture and core logic of this tool (save parsing, platform
+detection, offset handling, flag toggling, checksum and Xbox re-signing flow)
+were written by me.
+
+AI (Claude) was used for:
+
+- **Comments and documentation** (code comments, `Docs.md`, README wording).
+- **Fixing `crypto.lua`.** My original SHA-1 / HMAC-SHA1 was a direct
+  translation of the algorithm from Wikipedia into Lua, and it had several
+  bugs caused by C/Lua differences: `Maj` computed with addition instead of
+  XOR, precision loss in 32-bit rotation, signed/unsigned handling on LuaJIT,
+  and a bitwise fallback that ignored extra arguments.
+
+All fixes are covered by the test suite in `debug.lua` (standard SHA-1 and
+RFC 2202 HMAC-SHA1 vectors) on every bitwise backend.
+
+---
+
 ## Acknowledgements
 
 This project would not have been possible without the work of many members of the GTA modding and reverse-engineering community.
