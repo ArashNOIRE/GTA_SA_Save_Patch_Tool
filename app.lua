@@ -23,8 +23,24 @@ local function fail(message)
 end
 
 -- Validate terminal parameters and present instructions if requirements aren't met
-if not inputFile or not outputFile or (mode ~= "c" and mode ~= "uc" and mode ~= "auto") then
-    print("GTA SA Save Patch Tool (PC / PS2 / XBOX v1)\n\nUsage:\n  lua app.lua c/uc/auto input.b output.b")
+if not inputFile or
+   (mode ~= "c" and
+    mode ~= "uc" and
+    mode ~= "auto" and
+    mode ~= "status") or
+   (mode ~= "status" and not outputFile) then
+
+    print("GTA SA Save Patch Tool")
+
+    print([[
+Usage:
+
+  lua app.lua c input.b output.b
+  lua app.lua uc input.b output.b
+  lua app.lua auto input.b output.b
+  lua app.lua status input.b
+]])
+
     os.exit(1)
 end
 
@@ -85,16 +101,14 @@ local function writeChecksum(bytes, config, baseOffset)
     bytes[csIndex + 3] = math.floor(sum / 16777216) % 256
 end
 
--- Recalculates and signs the 20-byte Xbox dashboard integrity block
-local function resignXboxSignature(bytes)
-    -- Step 1: Extract the mutable game save data context (everything from byte 21 onwards)
+-- Computes the 20-byte Xbox HMAC-SHA1 signature (as a raw string) over bytes[21..end]
+local function computeXboxSignature(bytes)
     local parts = {}
     for i = 21, #bytes, CHUNK do
         parts[#parts + 1] = string.char(unpack(bytes, i, math.min(i + CHUNK - 1, #bytes)))
     end
     local message = table.concat(parts)
 
-    -- Step 2: Convert the unique GTA San Andreas Xbox Signature Key from Hex to Binary
     local hexKey = "E3455E30DB1AEDC5A5CC787CDE5DAACE"
     local keyBuffer = {}
     for i = 1, #hexKey, 2 do
@@ -102,10 +116,56 @@ local function resignXboxSignature(bytes)
     end
     local key = table.concat(keyBuffer)
 
-    -- Step 3: Run the extracted save contents through the HMAC-SHA1 core module
-    local signature = crypto.hmac_sha1(key, message)
+    return crypto.hmac_sha1(key, message)
+end
 
-    -- Step 4: Write the newly calculated 20-byte token into the front of the save array
+-- Reads the stored little-endian 32-bit checksum
+local function readStoredChecksum(bytes, config, baseOffset)
+    local i = baseOffset + config.csSize + 1
+    return bytes[i]
+        + bytes[i + 1] * 256
+        + bytes[i + 2] * 65536
+        + bytes[i + 3] * 16777216
+end
+
+-- Will show an Report from the input file
+local function showStatus(bytes, platform, flag, baseOffset)
+
+    local status = "Unknown"
+    if flag == 0x00 then
+        status = "Uncensored"
+    elseif flag == 0x01 then
+        status = "Censored"
+    end
+
+    -- Checksum validation
+    local stored   = readStoredChecksum(bytes, platform, baseOffset)
+    local computed = calculateChecksum(bytes, platform, baseOffset)
+    local checksumText = (stored == computed) and "Valid" or "INVALID"
+
+    -- Signature validation (Xbox only)
+    local signatureText = "N/A (not an Xbox save)"
+    if baseOffset == 20 then
+        local expected = computeXboxSignature(bytes)
+        local actual = string.char(unpack(bytes, 1, 20))
+        signatureText = (expected == actual) and "Valid" or "INVALID"
+    end
+
+    print("")
+    print("GTA SA Save Status")
+    print("-------------------------")
+    print("Platform: " .. platform.name)
+    print("Censorship: " .. status)
+    print("File Size: " .. #bytes .. " bytes")
+    print(string.format("Checksum: %s (stored: 0x%08X, computed: 0x%08X)",
+        checksumText, stored, computed))
+    print("Signature: " .. signatureText)
+    print("-------------------------")
+end
+
+-- Recalculates and signs the 20-byte Xbox dashboard integrity block
+local function resignXboxSignature(bytes)
+    local signature = computeXboxSignature(bytes)
     for i = 1, 20 do
         bytes[i] = signature:byte(i)
     end
@@ -154,8 +214,6 @@ if not currentPlatform then
     fail(string.format("Unsupported save or version. ID: %s", versionId))
 end
 
-print("Detected Platform: " .. currentPlatform.name)
-
 -- The file must be long enough to contain the whole checksummed block plus the checksum itself
 local requiredSize = baseOffset + currentPlatform.csSize + 4
 if #bytes < requiredSize then
@@ -175,7 +233,12 @@ if flag ~= FLAG_UNCENSORED and flag ~= FLAG_CENSORED then
         flag, currentPlatform.flagOffset))
 end
 
--- 4. Apply State Toggle Constraints
+-- 4. Apply State Toggle Constraints or Show the status of the save file
+if mode == "status" then
+    showStatus(bytes, currentPlatform, flag, baseOffset)
+    return
+end
+
 local target = mode
 if mode == "auto" then
     target = (flag == FLAG_CENSORED) and "uc" or "c"
@@ -183,9 +246,11 @@ end
 
 local changed = false
 if target == "uc" and flag == FLAG_CENSORED then
+    print("Detected Platform: " .. currentPlatform.name)
     bytes[OFF_FLAG] = FLAG_UNCENSORED
     changed = true
 elseif target == "c" and flag == FLAG_UNCENSORED then
+    print("Detected Platform: " .. currentPlatform.name)
     bytes[OFF_FLAG] = FLAG_CENSORED
     changed = true
 end
